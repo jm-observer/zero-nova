@@ -245,12 +245,15 @@ impl StreamReceiver for OpenAiCompatStreamReceiver {
                         return Ok(None);
                     }
                     RawSseEvent::Data(json_str) => {
-                        let response: CreateChatCompletionStreamResponse = serde_json::from_str(&json_str)
+                        // 原始 wire JSON 先留一份：强类型 round-trip 会丢掉
+                        // `async-openai` 未定义的字段（`delta.reasoning` 就是
+                        // 这么丢的），trace 里存 round-trip 结果等于把证据擦掉。
+                        let raw: serde_json::Value = serde_json::from_str(&json_str)
                             .map_err(|e| anyhow!("Failed to parse openai-compatible SSE JSON: {}", e))?;
-                        if let Ok(json) = serde_json::to_value(&response) {
-                            self.response_chunks.push(json);
-                        }
-                        self.process_response(response);
+                        let response: CreateChatCompletionStreamResponse = serde_json::from_value(raw.clone())
+                            .map_err(|e| anyhow!("Failed to parse openai-compatible SSE JSON: {}", e))?;
+                        self.process_response(response, &raw);
+                        self.response_chunks.push(raw);
                         continue;
                     }
                 }
@@ -282,7 +285,7 @@ impl StreamReceiver for OpenAiCompatStreamReceiver {
 }
 
 impl OpenAiCompatStreamReceiver {
-    fn process_response(&mut self, response: CreateChatCompletionStreamResponse) {
+    fn process_response(&mut self, response: CreateChatCompletionStreamResponse, raw: &serde_json::Value) {
         // --- Usage 处理 ---
         if let Some(usage) = response.usage {
             self.event_queue.push_back(ProviderStreamEvent::MessageComplete {
@@ -300,6 +303,14 @@ impl OpenAiCompatStreamReceiver {
         }
 
         let delta = &choice.delta;
+
+        // --- Reasoning / thinking 增量 ---
+        // 必须从原始 JSON 取：见 extract_reasoning_delta 的说明。顺序置于 content
+        // 之前，与 Anthropic 侧 thinking 先于 text 的既有顺序一致。
+        if let Some(reasoning) = extract_reasoning_delta(raw) {
+            self.event_queue
+                .push_back(ProviderStreamEvent::ThinkingDelta(reasoning));
+        }
 
         // --- Text content ---
         if let Some(content) = &delta.content {
@@ -365,6 +376,29 @@ impl OpenAiCompatStreamReceiver {
             });
         }
     }
+}
+
+/// 从**原始** SSE chunk 中提取 reasoning 增量。
+///
+/// 为什么不走强类型：`async-openai` 0.36.1 的
+/// `ChatCompletionStreamResponseDelta` 只有 `content` / `tool_calls` /
+/// `role` / `refusal`，没有任何 reasoning 字段，serde 会把未知字段静默丢弃。
+///
+/// 两个 key 都认：
+/// - `reasoning_content` —— DeepSeek 起头、目前较通行的事实标准；
+/// - `reasoning` —— vllm `--reasoning-parser` 实际吐的裸字段名。
+///
+/// 2026-11-04 线上事故即由后者引起：vllm（`--reasoning-parser gemma4` + 不闭合
+/// 定界符的去审查权重）把**全部正文**放进 `delta.reasoning`，`delta.content`
+/// 全程为空，于是整轮回复变空并被宿主静默丢弃，用户一个字都收不到。
+/// 详见 zero 仓库 `docs/rfc/2026-11-05-reasoning-delta-silent-drop/`。
+fn extract_reasoning_delta(chunk: &serde_json::Value) -> Option<String> {
+    let delta = chunk.get("choices")?.get(0)?.get("delta")?;
+    ["reasoning", "reasoning_content"]
+        .into_iter()
+        .filter_map(|key| delta.get(key).and_then(|value| value.as_str()))
+        .find(|text| !text.is_empty())
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -478,5 +512,79 @@ mod tests {
             body["extra_body"]["chat_template_kwargs"]["preserve_thinking"],
             serde_json::json!(true)
         );
+    }
+
+    // ============ delta.reasoning 流式增量提取（2026-11-05） ============
+    //
+    // 背景：vllm 配 `--reasoning-parser gemma4` 时会把正文放进
+    // `choices[].delta.reasoning`（裸 `reasoning`，非规范的 `reasoning_content`），
+    // `delta.content` 全程为空。`async-openai` 0.36.1 的
+    // ChatCompletionStreamResponseDelta 没有这两个字段，serde 静默丢弃，
+    // 于是整轮回复变空、用户收不到任何东西。详见
+    // zero: docs/rfc/2026-11-05-reasoning-delta-silent-drop/
+
+    #[test]
+    fn reasoning_delta_is_extracted() {
+        let chunk = serde_json::json!({
+            "choices": [{ "index": 0, "delta": { "reasoning": "图中" } }]
+        });
+        assert_eq!(extract_reasoning_delta(&chunk).as_deref(), Some("图中"));
+    }
+
+    #[test]
+    fn reasoning_content_delta_is_extracted() {
+        let chunk = serde_json::json!({
+            "choices": [{ "index": 0, "delta": { "reasoning_content": "图中" } }]
+        });
+        assert_eq!(extract_reasoning_delta(&chunk).as_deref(), Some("图中"));
+    }
+
+    #[test]
+    fn empty_reasoning_is_ignored() {
+        for delta in [
+            serde_json::json!({ "reasoning": "" }),
+            serde_json::json!({ "reasoning": serde_json::Value::Null }),
+            serde_json::json!({ "reasoning_content": "" }),
+            serde_json::json!({ "content": "abc" }),
+        ] {
+            let chunk = serde_json::json!({ "choices": [{ "index": 0, "delta": delta }] });
+            assert_eq!(extract_reasoning_delta(&chunk), None, "delta={chunk}");
+        }
+    }
+
+    #[test]
+    fn missing_delta_is_ignored() {
+        for chunk in [
+            serde_json::json!({ "choices": [] }),
+            serde_json::json!({}),
+            serde_json::json!({ "choices": [{ "index": 0 }] }),
+        ] {
+            assert_eq!(extract_reasoning_delta(&chunk), None, "chunk={chunk}");
+        }
+    }
+
+    /// 2026-11-04 21:50:55 微信「这个笔画怎么读？」实际抓到的 SSE 序列：正文 23 个
+    /// token 全在 `delta.reasoning`，`content` 只有第一帧的空串。拼接后必须拿回
+    /// 完整答案，而不是空。
+    #[test]
+    fn gemma4_reasoning_only_stream_yields_full_text() {
+        let frames = [
+            serde_json::json!({"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"图中"}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"红圈圈出的笔"}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"画是“了”"}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"字的撇"}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"笔，"}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"读音为 **le"}}]}),
+            serde_json::json!({"choices":[{"index":0,"delta":{"reasoning":"**。"},"finish_reason":"stop"}]}),
+        ];
+
+        let joined: String = frames
+            .iter()
+            .filter_map(extract_reasoning_delta)
+            .collect::<Vec<_>>()
+            .join("");
+
+        assert_eq!(joined, "图中红圈圈出的笔画是“了”字的撇笔，读音为 **le**。");
     }
 }

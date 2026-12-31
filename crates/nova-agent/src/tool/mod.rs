@@ -1,3 +1,4 @@
+mod host_policy;
 mod path_preprocess;
 mod registry;
 mod schema_validation;

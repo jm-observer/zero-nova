@@ -25,6 +25,9 @@ pub async fn register_external_tools(registry: &ToolRegistry, tools_dir: &Path) 
         tools_dir.display()
     );
     for def in definitions {
+        if !registry.external_allowed(&def) {
+            continue;
+        }
         let name = def.name.clone();
         let description = def.description.clone();
         let input_schema = def.input_schema.clone();

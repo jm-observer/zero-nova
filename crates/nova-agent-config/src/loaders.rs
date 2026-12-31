@@ -301,6 +301,7 @@ impl RawAppConfig {
                 llms,
                 search: self.search,
                 tool: ToolConfig {
+                    host_policy: None,
                     bash: self.tool.bash,
                     skills_dir: self.tool.skills_dir,
                     prompts_dir: self.tool.prompts_dir,

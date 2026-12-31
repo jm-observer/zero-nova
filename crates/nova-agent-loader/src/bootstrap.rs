@@ -59,7 +59,7 @@ pub async fn build_agent_runtime(config: &AppConfig, options: AgentRuntimeBuildO
 
     let task_store = TaskStoreHandle::new(TaskStore::new());
     let http_clients = HttpClients::new()?;
-    let tools = ToolRegistry::new();
+    let tools = ToolRegistry::with_host_policy(config.tool.host_policy.clone());
     let agent_prompt_service = build_agent_prompt_service(Arc::new(config.clone()));
     let runtime_builder = build_subagent_runtime_builder(Arc::new(config.clone()));
     register_builtin_tools_with_services(
@@ -227,7 +227,7 @@ pub async fn build_application(config: AppConfig) -> Result<Arc<AgentApplication
     let http_clients = HttpClients::new()?;
     let config_store = ConfigStore::new(config.clone());
 
-    let tools = ToolRegistry::new();
+    let tools = ToolRegistry::with_host_policy(config.tool.host_policy.clone());
     let agent_prompt_service = build_agent_prompt_service(Arc::new(config.clone()));
     let runtime_builder = build_subagent_runtime_builder(Arc::new(config.clone()));
     // 克隆一份 builder 句柄给 AgentApplicationImpl。SubagentRuntimeBuilder 的

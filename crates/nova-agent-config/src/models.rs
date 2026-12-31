@@ -313,8 +313,19 @@ pub struct SearchConfig {
     pub tavily_api_key: Option<String>,
 }
 
+/// Capability ceiling supplied only by the embedding host. Never loaded from user TOML.
+#[derive(Debug, Clone)]
+pub struct HostToolPolicy {
+    pub allowed: Vec<String>,
+    /// External tool name -> exact executable and fixed subcommands.
+    pub external: HashMap<String, (String, Vec<String>)>,
+    pub markdown_root: PathBuf,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ToolConfig {
+    #[serde(skip)]
+    pub host_policy: Option<HostToolPolicy>,
     #[serde(default)]
     pub bash: BashConfig,
     pub skills_dir: Option<String>,

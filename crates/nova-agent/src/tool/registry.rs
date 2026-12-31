@@ -117,6 +117,7 @@ pub trait Tool: Send + Sync {
 
 /// Registry for storing and accessing tools.
 pub struct ToolRegistry {
+    host_policy: Option<crate::config::HostToolPolicy>,
     state: Mutex<RegistryState>,
     snapshot: RwLock<Arc<RegistrySnapshot>>,
 }
@@ -302,9 +303,14 @@ impl TurnToolView {
 impl ToolRegistry {
     /// Creates a new empty `ToolRegistry`.
     pub fn new() -> Self {
+        Self::with_host_policy(None)
+    }
+
+    pub fn with_host_policy(host_policy: Option<crate::config::HostToolPolicy>) -> Self {
         let state = RegistryState::new();
         let snapshot = RegistrySnapshot::from_state(&state);
         Self {
+            host_policy,
             state: Mutex::new(state),
             snapshot: RwLock::new(Arc::new(snapshot)),
         }
@@ -328,17 +334,36 @@ impl ToolRegistry {
         snapshot
     }
 
+    fn allowed(&self, name: &str) -> bool {
+        self.host_policy
+            .as_ref()
+            .is_none_or(|p| p.allowed.iter().any(|n| n == name) || p.external.contains_key(name))
+    }
+
+    pub(super) fn external_allowed(&self, def: &super::external::schema::ExternalToolDefinition) -> bool {
+        self.host_policy.as_ref().is_none_or(|policy| {
+            policy
+                .external
+                .get(&def.name)
+                .is_some_and(|(command, args)| command == &def.execution.command && args == &def.execution.subcommands)
+        })
+    }
+
     /// Registers a single tool.
     pub async fn register(&self, tool: Box<dyn Tool>) {
         let mut state = self.lock_state_async().await;
-        state.tools.push(Arc::from(tool));
+        if self.host_policy.is_none() || self.allowed(&tool.definition().name) {
+            state.tools.push(Arc::from(tool));
+        }
         let _ = self.refresh_snapshot_locked_async(&state).await;
     }
     /// Registers multiple tools at once.
     pub async fn register_many(&self, tools: Vec<Box<dyn Tool>>) {
         let mut guard = self.lock_state_async().await;
         for tool in tools {
-            guard.tools.push(Arc::from(tool));
+            if self.host_policy.is_none() || self.allowed(&tool.definition().name) {
+                guard.tools.push(Arc::from(tool));
+            }
         }
         let _ = self.refresh_snapshot_locked_async(&guard).await;
     }
@@ -366,6 +391,9 @@ impl ToolRegistry {
         factory: Box<dyn Fn() -> Arc<dyn Tool> + Send + Sync>,
         category: DeferredToolCategory,
     ) {
+        if !self.allowed(&name) {
+            return;
+        }
         let entry = DeferredToolEntry {
             name,
             description,
@@ -646,6 +674,20 @@ impl ToolRegistry {
         mut input: serde_json::Value,
         context: Option<ToolContext>,
     ) -> anyhow::Result<ToolOutput> {
+        let canonical_name = match name {
+            "bash" => "Bash",
+            "read_file" => "Read",
+            "write_file" => "Write",
+            "web_fetch" => "WebFetch",
+            "web_search" => "WebSearch",
+            other => other,
+        };
+
+        // Check aliases and special dispatch paths even when a model ignores the advertised inventory.
+        if !self.allowed(canonical_name) {
+            return Ok(super::host_policy::denied());
+        }
+
         if name == builtin::tool_info::TOOL_NAME {
             let definition = builtin::tool_info::tool_definition();
             if let Err(error_output) = crate::tool::schema_validation::validate_input_against_schema(
@@ -670,17 +712,16 @@ impl ToolRegistry {
             return builtin::tool_search::execute(self, input, context.as_ref()).await;
         }
 
-        let canonical_name = match name {
-            "bash" => "Bash",
-            "read_file" => "Read",
-            "write_file" => "Write",
-            "web_fetch" => "WebFetch",
-            "web_search" => "WebSearch",
-            other => other,
-        };
-
         if matches!(canonical_name, "Read" | "Write" | "Edit") {
-            if let Err(error_output) =
+            if let Some(policy) = &self.host_policy {
+                let Some(path) = super::host_policy::markdown_path(policy, &input).await else {
+                    return Ok(super::host_policy::denied());
+                };
+                input["file_path"] = Value::String(path);
+                if let Some(object) = input.as_object_mut() {
+                    object.remove("path");
+                }
+            } else if let Err(error_output) =
                 crate::tool::path_preprocess::preprocess_file_tool_input(canonical_name, &mut input, context.as_ref())
             {
                 return Ok(error_output);
@@ -1426,5 +1467,97 @@ mod tests {
         let reps = registry.list_deferred_representations().await;
         assert_eq!(reps.len(), 1);
         assert_eq!(reps[0].name, "DeferredTool");
+    }
+}
+
+#[cfg(test)]
+mod host_policy_tests {
+    use super::*;
+    use crate::config::HostToolPolicy;
+    use serde_json::json;
+
+    fn scoped(root: PathBuf) -> ToolRegistry {
+        ToolRegistry::with_host_policy(Some(HostToolPolicy {
+            allowed: vec!["Read".into(), "Write".into(), "Edit".into()],
+            external: HashMap::new(),
+            markdown_root: root,
+        }))
+    }
+
+    #[tokio::test]
+    async fn host_policy_checks_aliases_and_deferred_registration() {
+        let registry = scoped(PathBuf::new());
+        registry
+            .register(Box::new(builtin::bash::BashTool::new(&Default::default())))
+            .await;
+        registry
+            .register_deferred(
+                "WebFetch".into(),
+                String::new(),
+                json!({}),
+                Box::new(|| panic!("must never resolve")),
+            )
+            .await;
+        assert!(!registry.has_loaded_tool("Bash").await);
+        assert!(!registry.resolve_deferred("s", "WebFetch").await);
+        for name in ["bash", "Bash", "web_fetch", "ToolInfo", "ToolSearch", "Unknown"] {
+            let output = registry.execute(name, json!({}), None).await.unwrap();
+            assert!(output.is_error && output.content.contains("denied"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn host_policy_confines_markdown_before_file_io() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("knowledge");
+        tokio::fs::create_dir(&root).await?;
+        let registry = scoped(root.clone());
+        registry
+            .register_many(vec![
+                Box::new(builtin::read::ReadTool::new(None)),
+                Box::new(builtin::write::WriteTool::new(None)),
+                Box::new(builtin::edit::EditTool::new(None)),
+            ])
+            .await;
+        let write = registry
+            .execute(
+                "write_file",
+                json!({"file_path":"knowledge/topic.md","content":"fixture"}),
+                None,
+            )
+            .await?;
+        assert!(!write.is_error, "{}", write.content);
+        let read = registry
+            .execute("read_file", json!({"file_path":root.join("topic.md")}), None)
+            .await?;
+        assert!(!read.is_error && read.content.contains("fixture"));
+        for path in [
+            "knowledge/../outside.md",
+            "other.md",
+            "knowledge/hidden.toml",
+            "knowledge/.config.md",
+            "knowledge/file:alt.md",
+        ] {
+            for name in ["Read", "write_file", "Edit"] {
+                let denied = registry
+                    .execute(name, json!({"file_path":path,"content":"blocked"}), None)
+                    .await?;
+                assert!(denied.is_error && denied.content.contains("denied"), "{name} {path}");
+            }
+        }
+        assert!(!temp.path().join("outside.md").exists());
+        #[cfg(unix)]
+        {
+            tokio::fs::symlink(temp.path().join("outside.md"), root.join("link.md")).await?;
+            let denied = registry
+                .execute(
+                    "Write",
+                    json!({"file_path":"knowledge/link.md","content":"blocked"}),
+                    None,
+                )
+                .await?;
+            assert!(denied.is_error && !temp.path().join("outside.md").exists());
+        }
+        Ok(())
     }
 }

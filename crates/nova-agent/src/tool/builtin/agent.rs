@@ -192,6 +192,10 @@ impl SubagentRuntimeBuilder {
         self.native_deferred_seeds.write().await.push(seed);
     }
 
+    fn new_registry(&self) -> crate::tool::ToolRegistry {
+        crate::tool::ToolRegistry::with_host_policy(self.config.tool.host_policy.clone())
+    }
+
     pub async fn build_runtime(
         &self,
         spec: &AgentSpec,
@@ -211,7 +215,7 @@ impl SubagentRuntimeBuilder {
             crate::network::build_provider_client()?,
         );
 
-        let sub_registry = crate::tool::ToolRegistry::new();
+        let sub_registry = self.new_registry();
         if let Some(ctx) = context.as_ref() {
             if let (Some(task_store), Some(skill_registry)) = (ctx.task_store.as_ref(), ctx.skill_registry.as_ref()) {
                 let http_clients = crate::network::HttpClients::new()?;
@@ -1108,6 +1112,30 @@ mod tests {
                 }) as Arc<dyn Tool>
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn child_registry_inherits_host_policy_before_native_preload() {
+        let mut config = AppConfig::new(PathBuf::from("fixture"));
+        config.tool.host_policy = Some(crate::config::HostToolPolicy {
+            allowed: vec!["session_flag".into()],
+            external: Default::default(),
+            markdown_root: PathBuf::from("fixture/knowledge"),
+        });
+        let builder = SubagentRuntimeBuilder::new(Arc::new(config));
+        let registry = builder.new_registry();
+        let denied_calls = Arc::new(AtomicUsize::new(0));
+        apply_native_deferred_seeds(
+            &registry,
+            &[
+                seed_with_counter("session_flag", Arc::new(AtomicUsize::new(0))),
+                seed_with_counter("Bash", denied_calls.clone()),
+            ],
+        )
+        .await;
+        assert!(!registry.resolve_deferred("child", "Bash").await);
+        assert_eq!(denied_calls.load(Ordering::SeqCst), 0);
+        assert!(registry.resolve_deferred("child", "session_flag").await);
     }
 
     #[tokio::test]
